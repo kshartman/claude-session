@@ -2,7 +2,7 @@
 
 // VERSION is canonical in the VERSION file; `bun run build` syncs this constant
 // via scripts/sync-version.ts. Edit the VERSION file, not this line.
-export const VERSION = "1.14.1";
+export const VERSION = "1.15.0";
 export const SCHEMA_VERSION = 2;
 
 export type SessionState = "WORKING" | "WAITING" | "IDLE" | "DEAD";
@@ -440,6 +440,52 @@ export interface JsonlParseResult {
   startedAt: Date | null;
 }
 
+/**
+ * Text Claude Code writes as a "user" line that the human never typed: the
+ * slash-command echo, its output, and the caveat a /clear session starts with.
+ */
+const SYNTHETIC_USER_PREFIXES = [
+  "<command-name>",
+  "<command-message>",
+  "<command-args>",
+  "<local-command-caveat>",
+  "<local-command-stdout>",
+  "<local-command-stderr>",
+];
+
+/**
+ * The text of a user line the human actually typed, or null. Skips lines
+ * flagged `isMeta` (the /clear caveat) or `isCompactSummary` (the "This session
+ * is being continued…" summary /compact writes), and slash-command plumbing,
+ * so a session started by /clear or /compact is titled by its first real
+ * prompt instead of boilerplate.
+ */
+function humanMessageText(obj: Record<string, unknown>): string | null {
+  if (obj["isMeta"] === true || obj["isCompactSummary"] === true) return null;
+  const message = obj["message"];
+  if (typeof message !== "object" || message === null) return null;
+  const content = (message as Record<string, unknown>)["content"];
+  let text: string | null = null;
+  if (typeof content === "string") {
+    text = content;
+  } else if (Array.isArray(content)) {
+    // content can be an array of blocks; take the first text block
+    for (const block of content) {
+      if (typeof block === "object" && block !== null) {
+        const t = (block as Record<string, unknown>)["text"];
+        if (typeof t === "string") {
+          text = t;
+          break;
+        }
+      }
+    }
+  }
+  if (text === null) return null;
+  const head = text.trimStart();
+  if (head.length === 0 || SYNTHETIC_USER_PREFIXES.some((p) => head.startsWith(p))) return null;
+  return text;
+}
+
 export async function parseSessionJsonl(
   filePath: string
 ): Promise<JsonlParseResult> {
@@ -465,28 +511,8 @@ export async function parseSessionJsonl(
 
       // Extract first human message as title
       if (title === null && obj["type"] === "user") {
-        const message = obj["message"] as Record<string, unknown> | undefined;
-        if (message) {
-          const content = message["content"];
-          if (typeof content === "string") {
-            title = content.slice(0, 80);
-          } else if (Array.isArray(content)) {
-            // content can be an array of blocks, find text
-            for (const block of content) {
-              if (
-                typeof block === "object" &&
-                block !== null &&
-                "text" in block &&
-                typeof (block as Record<string, unknown>)["text"] === "string"
-              ) {
-                title = (
-                  (block as Record<string, unknown>)["text"] as string
-                ).slice(0, 80);
-                break;
-              }
-            }
-          }
-        }
+        const text = humanMessageText(obj);
+        if (text !== null) title = text.slice(0, 80);
       }
 
       // Extract earliest timestamp
@@ -841,9 +867,14 @@ export function isRunning(s: Pick<SessionRecord, "state">): boolean {
  * `cs gc`: per project+host, keep the most recently updated session; the
  * older ones are removed unless running, in which case they are kept too.
  */
-export function gcPlan<T extends Pick<SessionRecord, "project_name" | "machine" | "updated_at" | "state">>(
-  records: readonly T[]
-): { remove: T[]; keptRunning: T[] } {
+type HistoryFields = Pick<SessionRecord, "project_name" | "machine" | "updated_at" | "state">;
+
+/**
+ * Sessions grouped by project+host, each group newest first. One group is one
+ * line of work: /clear, /compact and resume each start a new session file in
+ * the same project on the same host, so the older files are its history.
+ */
+function historyGroups<T extends HistoryFields>(records: readonly T[]): T[][] {
   const groups = new Map<string, T[]>();
   for (const r of records) {
     const key = `${r.project_name}\0${r.machine}`;
@@ -851,14 +882,46 @@ export function gcPlan<T extends Pick<SessionRecord, "project_name" | "machine" 
     group.push(r);
     groups.set(key, group);
   }
+  const byNewest = (a: T, b: T): number => b.updated_at.getTime() - a.updated_at.getTime();
+  return [...groups.values()].map((g) => g.sort(byNewest));
+}
+
+export function gcPlan<T extends HistoryFields>(
+  records: readonly T[]
+): { remove: T[]; keptRunning: T[] } {
   const remove: T[] = [];
   const keptRunning: T[] = [];
-  for (const group of groups.values()) {
-    group.sort((a, b) => b.updated_at.getTime() - a.updated_at.getTime());
+  for (const group of historyGroups(records)) {
     for (const older of group.slice(1)) (isRunning(older) ? keptRunning : remove).push(older);
   }
   const byNewest = (a: T, b: T): number => b.updated_at.getTime() - a.updated_at.getTime();
   return { remove: remove.sort(byNewest), keptRunning: keptRunning.sort(byNewest) };
+}
+
+/**
+ * Display view of the same grouping: the newest session of each project+host,
+ * plus any older one still running (never hidden). The hidden older ones are
+ * counted on their group's newest record. Nothing is deleted — `shown` keeps
+ * the input order, and `--all` callers skip this entirely.
+ */
+export function collapseHistory<T extends HistoryFields>(
+  records: readonly T[]
+): { shown: T[]; hiddenOn: Map<T, number>; hidden: number } {
+  const keep = new Set<T>();
+  const hiddenOn = new Map<T, number>();
+  let hidden = 0;
+  for (const [newest, ...older] of historyGroups(records)) {
+    if (!newest) continue;
+    keep.add(newest);
+    let n = 0;
+    for (const o of older) {
+      if (isRunning(o)) keep.add(o);
+      else n++;
+    }
+    if (n > 0) hiddenOn.set(newest, n);
+    hidden += n;
+  }
+  return { shown: records.filter((r) => keep.has(r)), hiddenOn, hidden };
 }
 
 /**
@@ -878,6 +941,34 @@ export function tmuxOwners(
     if (!cur || e.updated_at.getTime() > cur.updated_at.getTime()) newest.set(e.tmux, e);
   }
   return new Set([...newest.values()].map((e) => e.session_id));
+}
+
+/**
+ * Dashboard: which record each live tmux session's state belongs to. A record
+ * gets it only if it owns the tmux session (tmux_session, which sync sets for
+ * the newest file only). Records not yet synced fall back to title == tmux
+ * name, but only the newest such record, and only for a tmux session no record
+ * owns — otherwise every old file sharing a /rename name showed as live.
+ */
+export function liveTmuxClaims<T extends Pick<SessionRecord, "tmux_session" | "title" | "updated_at">>(
+  records: readonly T[],
+  live: { has(name: string): boolean }
+): Map<T, string> {
+  const claimed = new Map<T, string>();
+  const owned = new Set<string>();
+  for (const r of records) {
+    if (r.tmux_session && live.has(r.tmux_session)) {
+      claimed.set(r, r.tmux_session);
+      owned.add(r.tmux_session);
+    }
+  }
+  const newestFirst = [...records].sort((a, b) => b.updated_at.getTime() - a.updated_at.getTime());
+  for (const r of newestFirst) {
+    if (claimed.has(r) || !r.title || !live.has(r.title) || owned.has(r.title)) continue;
+    claimed.set(r, r.title);
+    owned.add(r.title);
+  }
+  return claimed;
 }
 
 // The same keep-signal rule as a JS predicate, for code paths that filter

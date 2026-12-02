@@ -57,7 +57,7 @@ The installer sets up periodic sync every 5 minutes — crontab on Linux, Launch
 <!-- BEGIN GENERATED COMMANDS — edit commands.ts, run: bun scripts/gen-docs.ts -->
 ### `cs [--sort [field]] [--orphans]`
 
-Display the local dashboard: a single merged table of this machine's sessions with live tmux state overlaid on database records. No duplicates. Falls back to a tmux-only display if MongoDB is unreachable.
+Display the local dashboard: a single merged table of this machine's sessions with live tmux state overlaid on database records. No duplicates: older sessions of the same project fold into its newest row as `+N` (as in `cs list`), and live state goes only to the session that owns its tmux session, never to every older one sharing its name. Falls back to a tmux-only display if MongoDB is unreachable.
 
 With `--orphans`, also lists untracked tmux sessions that are running Claude but have no database record (e.g. sessions started manually outside cs).
 
@@ -69,15 +69,18 @@ Harvest session metadata from `~/.claude/projects/` and upsert it to MongoDB. De
 
 With `--quiet`, suppresses all output — this is the form the periodic cron/LaunchAgent sync runs.
 
-### `cs list [--local] [--host <name>] [--project <name>] [--limit <n>] [--sort [field]]`
+### `cs list [--local] [--host <name>] [--project <name>] [--limit <n>] [--sort [field]] [--all]`
 
 List sessions from the database, most recently updated first. Defaults to all hosts.
+
+`/clear`, `/compact` and resume each start a new session file, so one line of work leaves a trail of older sessions in the same project on the same host. The list shows only the newest of them and folds the rest into a dim `+N` after its title; an older session still running in tmux is always shown. Nothing is deleted — `--all` shows the full history, and `cs gc` soft-deletes the older ones if you want them gone.
 
 - `--sort [field]` — Sort by `title`, `updated`, `host`, or `project` (`--sort` alone sorts by title). Ties are broken by the remaining fields in that order.
 - `--local` — Show sessions from this host only.
 - `--host <name>` — Filter to a specific host. Accepts short names (e.g. `dev` matches `dev.example.com`).
 - `--project <name>` — Filter by project name.
 - `--limit <n>` — Maximum number of results (default: 40).
+- `--all` — Show every session, including the older ones normally folded into their project's newest row as `+N`.
 
 ```bash
 cs list                        # all hosts

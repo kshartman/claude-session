@@ -1,4 +1,4 @@
-.TH CS 1 "2026-11-16" "cs 1.14.1" "Claude Session Manager"
+.TH CS 1 "2026-12-02" "cs 1.15.0" "Claude Session Manager"
 .SH NAME
 cs \- manage Claude Code sessions across multiple hosts
 .SH SYNOPSIS
@@ -28,8 +28,11 @@ activity, and sessions needing attention.
 .TP
 .BI "cs" " [\-\-sort [field]] [\-\-orphans]"
 Display the local dashboard: a single merged table of this machine's sessions
-with live tmux state overlaid on database records. No duplicates. Falls back
-to a tmux\-only display if MongoDB is unreachable.
+with live tmux state overlaid on database records. No duplicates: older
+sessions of the same project fold into its newest row as \fB+N\fP (as in \fBcs
+list\fP), and live state goes only to the session that owns its tmux session,
+never to every older one sharing its name. Falls back to a tmux\-only display
+if MongoDB is unreachable.
 .RS
 .PP
 With \fB\-\-orphans\fP, also lists untracked tmux sessions that are running
@@ -49,10 +52,17 @@ With \fB\-\-quiet\fP, suppresses all output \(em this is the form the periodic
 cron/LaunchAgent sync runs.
 .RE
 .TP
-.BI "cs list" " [\-\-local] [\-\-host <name>] [\-\-project <name>] [\-\-limit <n>] [\-\-sort [field]]"
+.BI "cs list" " [\-\-local] [\-\-host <name>] [\-\-project <name>] [\-\-limit <n>] [\-\-sort [field]] [\-\-all]"
 List sessions from the database, most recently updated first. Defaults to all
 hosts.
 .RS
+.PP
+\fB/clear\fP, \fB/compact\fP and resume each start a new session file, so one
+line of work leaves a trail of older sessions in the same project on the same
+host. The list shows only the newest of them and folds the rest into a dim
+\fB+N\fP after its title; an older session still running in tmux is always
+shown. Nothing is deleted \(em \fB\-\-all\fP shows the full history, and \fBcs
+gc\fP soft\-deletes the older ones if you want them gone.
 .TP
 .BI \-\-sort " [field]"
 Sort by \fBtitle\fP, \fBupdated\fP, \fBhost\fP, or \fBproject\fP
@@ -71,6 +81,10 @@ Filter by project name.
 .TP
 .BI \-\-limit " <n>"
 Maximum number of results (default: 40).
+.TP
+.B \-\-all
+Show every session, including the older ones normally folded into their
+project's newest row as \fB+N\fP.
 .RE
 .TP
 .BI "cs launch" " <project> [prompt]"

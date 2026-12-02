@@ -28495,6 +28495,11 @@ var LIST_OPTIONS = [
     term: "--limit <n>",
     help: "Max results (default: 40)",
     desc: "Maximum number of results (default: 40)."
+  },
+  {
+    term: "--all",
+    help: "Show full history (don't fold older sessions)",
+    desc: "Show every session, including the older ones normally folded into their project's newest row as `+N`."
   }
 ];
 var COMMANDS = [
@@ -28505,7 +28510,7 @@ var COMMANDS = [
     summary: "Smart dashboard (--orphans: show untracked claude tmux sessions)",
     details: [
       {
-        p: "Display the local dashboard: a single merged table of this machine's sessions with live tmux state overlaid on database records. No duplicates. Falls back to a tmux-only display if MongoDB is unreachable."
+        p: "Display the local dashboard: a single merged table of this machine's sessions with live tmux state overlaid on database records. No duplicates: older sessions of the same project fold into its newest row as `+N` (as in `cs list`), and live state goes only to the session that owns its tmux session, never to every older one sharing its name. Falls back to a tmux-only display if MongoDB is unreachable."
       },
       {
         p: "With `--orphans`, also lists untracked tmux sessions that are running Claude but have no database record (e.g. sessions started manually outside cs)."
@@ -28532,12 +28537,15 @@ var COMMANDS = [
   {
     id: "list",
     name: "cs list",
-    args: "[--local] [--host <name>] [--project <name>] [--limit <n>] [--sort [field]]",
+    args: "[--local] [--host <name>] [--project <name>] [--limit <n>] [--sort [field]] [--all]",
     helpArgs: "[options]",
     summary: "List sessions",
     details: [
       {
         p: "List sessions from the database, most recently updated first. Defaults to all hosts."
+      },
+      {
+        p: "`/clear`, `/compact` and resume each start a new session file, so one line of work leaves a trail of older sessions in the same project on the same host. The list shows only the newest of them and folds the rest into a dim `+N` after its title; an older session still running in tmux is always shown. Nothing is deleted \u2014 `--all` shows the full history, and `cs gc` soft-deletes the older ones if you want them gone."
       }
     ],
     options: LIST_OPTIONS,
@@ -28906,7 +28914,7 @@ var ARG_SPECS = {
   "": { flags: ["--orphans"], optionalValues: ["--sort"], positionals: 0 },
   sync: { flags: ["--quiet"], positionals: 0 },
   list: {
-    flags: ["--local"],
+    flags: ["--local", "--all"],
     values: ["--host", "--project", "--limit"],
     optionalValues: ["--sort"],
     positionals: 0
@@ -28940,7 +28948,7 @@ var ARG_SPECS = {
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { homedir, hostname as osHostname } from "os";
-var VERSION = "1.14.1";
+var VERSION = "1.15.0";
 var SCHEMA_VERSION = 2;
 var DEFAULT_REMOTE_PATH = "$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin";
 var CONFIG_DIR = join(homedir(), ".config", "cs");
@@ -29217,6 +29225,42 @@ function tryReconstruct(segments, idx, current) {
   }
   return null;
 }
+var SYNTHETIC_USER_PREFIXES = [
+  "<command-name>",
+  "<command-message>",
+  "<command-args>",
+  "<local-command-caveat>",
+  "<local-command-stdout>",
+  "<local-command-stderr>"
+];
+function humanMessageText(obj) {
+  if (obj["isMeta"] === true || obj["isCompactSummary"] === true)
+    return null;
+  const message = obj["message"];
+  if (typeof message !== "object" || message === null)
+    return null;
+  const content = message["content"];
+  let text = null;
+  if (typeof content === "string") {
+    text = content;
+  } else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (typeof block === "object" && block !== null) {
+        const t = block["text"];
+        if (typeof t === "string") {
+          text = t;
+          break;
+        }
+      }
+    }
+  }
+  if (text === null)
+    return null;
+  const head = text.trimStart();
+  if (head.length === 0 || SYNTHETIC_USER_PREFIXES.some((p) => head.startsWith(p)))
+    return null;
+  return text;
+}
 async function parseSessionJsonl(filePath) {
   let messageCount = 0;
   let title = null;
@@ -29234,20 +29278,9 @@ async function parseSessionJsonl(filePath) {
         sessionName = obj["agentName"];
       }
       if (title === null && obj["type"] === "user") {
-        const message = obj["message"];
-        if (message) {
-          const content = message["content"];
-          if (typeof content === "string") {
-            title = content.slice(0, 80);
-          } else if (Array.isArray(content)) {
-            for (const block of content) {
-              if (typeof block === "object" && block !== null && "text" in block && typeof block["text"] === "string") {
-                title = block["text"].slice(0, 80);
-                break;
-              }
-            }
-          }
-        }
+        const text = humanMessageText(obj);
+        if (text !== null)
+          title = text.slice(0, 80);
       }
       if (obj["timestamp"] && typeof obj["timestamp"] === "string") {
         const ts = new Date(obj["timestamp"]);
@@ -29446,7 +29479,7 @@ var NOT_RUNNING = { state: { $nin: LIVE_STATES } };
 function isRunning(s) {
   return s.state != null && LIVE_STATES.includes(s.state);
 }
-function gcPlan(records) {
+function historyGroups(records) {
   const groups = new Map;
   for (const r of records) {
     const key = `${r.project_name}\x00${r.machine}`;
@@ -29454,15 +29487,39 @@ function gcPlan(records) {
     group.push(r);
     groups.set(key, group);
   }
+  const byNewest = (a, b) => b.updated_at.getTime() - a.updated_at.getTime();
+  return [...groups.values()].map((g) => g.sort(byNewest));
+}
+function gcPlan(records) {
   const remove = [];
   const keptRunning = [];
-  for (const group of groups.values()) {
-    group.sort((a, b) => b.updated_at.getTime() - a.updated_at.getTime());
+  for (const group of historyGroups(records)) {
     for (const older of group.slice(1))
       (isRunning(older) ? keptRunning : remove).push(older);
   }
   const byNewest = (a, b) => b.updated_at.getTime() - a.updated_at.getTime();
   return { remove: remove.sort(byNewest), keptRunning: keptRunning.sort(byNewest) };
+}
+function collapseHistory(records) {
+  const keep = new Set;
+  const hiddenOn = new Map;
+  let hidden = 0;
+  for (const [newest, ...older] of historyGroups(records)) {
+    if (!newest)
+      continue;
+    keep.add(newest);
+    let n = 0;
+    for (const o of older) {
+      if (isRunning(o))
+        keep.add(o);
+      else
+        n++;
+    }
+    if (n > 0)
+      hiddenOn.set(newest, n);
+    hidden += n;
+  }
+  return { shown: records.filter((r) => keep.has(r)), hiddenOn, hidden };
 }
 function tmuxOwners(entries) {
   const newest = new Map;
@@ -29474,6 +29531,24 @@ function tmuxOwners(entries) {
       newest.set(e.tmux, e);
   }
   return new Set([...newest.values()].map((e) => e.session_id));
+}
+function liveTmuxClaims(records, live) {
+  const claimed = new Map;
+  const owned = new Set;
+  for (const r of records) {
+    if (r.tmux_session && live.has(r.tmux_session)) {
+      claimed.set(r, r.tmux_session);
+      owned.add(r.tmux_session);
+    }
+  }
+  const newestFirst = [...records].sort((a, b) => b.updated_at.getTime() - a.updated_at.getTime());
+  for (const r of newestFirst) {
+    if (claimed.has(r) || !r.title || !live.has(r.title) || owned.has(r.title))
+      continue;
+    claimed.set(r, r.title);
+    owned.add(r.title);
+  }
+  return claimed;
 }
 function isKeepSignalProtected(s) {
   return s.deleted_at == null && (s.agent_name != null || s.tag != null);
@@ -29518,18 +29593,6 @@ function purgeBulkFilter(pattern, opts) {
 
 // cs.ts
 var SORT_FIELDS = ["title", "updated", "host", "project"];
-function mongoSortSpec(field) {
-  switch (field) {
-    case "title":
-      return { title: 1 };
-    case "updated":
-      return { updated_at: -1 };
-    case "host":
-      return { machine: 1 };
-    case "project":
-      return { project_name: 1 };
-  }
-}
 function sortSessions(sessions, primary) {
   const cascade = [primary, ...SORT_FIELDS.filter((f) => f !== primary)];
   sessions.sort((a, b) => {
@@ -29814,6 +29877,17 @@ async function isClaudeSession(tmuxSession) {
   return result.stdout.toString().split(`
 `).some((cmd) => cmd.trim() === "claude");
 }
+function titleCell(s, olderHidden) {
+  const note = olderHidden > 0 ? ` +${olderHidden}` : "";
+  const width = 30 - note.length;
+  const title = s.title ?? "(no title)";
+  const trunc = title.length > width ? title.slice(0, width - 1) + ">" : title;
+  return staleText(trunc, s.updated_at) + (note ? dim(note) : "");
+}
+function projectCell(s) {
+  const proj = s.project_name.length > 12 ? s.project_name.slice(0, 11) + ">" : s.project_name;
+  return staleText(proj, s.updated_at);
+}
 async function cmdDashboard(config, sort, showOrphans) {
   const machine = getHostname(config);
   requireTmux();
@@ -29822,37 +29896,29 @@ async function cmdDashboard(config, sort, showOrphans) {
   for (const [name] of tmuxSessions) {
     liveStates.set(name, await detectLiveState(name));
   }
-  const dbSessions = await tryWithDb(config, async (_db, sessions) => {
-    const dbSort = sort ? mongoSortSpec(sort) : { updated_at: -1 };
-    return sessions.find({ machine, deleted_at: null }).sort(dbSort).limit(15).toArray();
-  });
+  const dbAll = await tryWithDb(config, async (_db, sessions) => sessions.find({ machine, deleted_at: null }).sort({ updated_at: -1 }).toArray());
+  const collapsed = dbAll ? collapseHistory(dbAll) : null;
+  const dbSessions = collapsed ? collapsed.shown : null;
   if (dbSessions && sort) {
     sortSessions(dbSessions, sort);
   }
+  dbSessions?.splice(15);
   console.log(bold(`  Claude Session Manager
 `));
   const headers = ["PROJECT", "ID", "STATE", "UPDATED", "TITLE"];
   const colWidths = [12, 14, 8, 10, 30];
-  if (dbSessions) {
-    const seenTmux = new Set;
+  if (dbSessions && collapsed) {
+    const claims = liveTmuxClaims(dbSessions, liveStates);
+    const seenTmux = new Set(claims.values());
     const rows = dbSessions.map((s) => {
-      let state = s.state ?? null;
-      if (s.tmux_session && liveStates.has(s.tmux_session)) {
-        state = liveStates.get(s.tmux_session) ?? null;
-        seenTmux.add(s.tmux_session);
-      } else if (s.title && liveStates.has(s.title)) {
-        state = liveStates.get(s.title) ?? null;
-        seenTmux.add(s.title);
-      }
-      const proj = s.project_name.length > 12 ? s.project_name.slice(0, 11) + ">" : s.project_name;
-      const title = s.title ?? "(no title)";
-      const truncTitle = title.length > 30 ? title.slice(0, 29) + ">" : title;
+      const tmux = claims.get(s);
+      const state = tmux !== undefined ? liveStates.get(tmux) ?? null : s.state ?? null;
       return [
-        staleText(proj, s.updated_at),
+        projectCell(s),
         dim(s.session_id.slice(0, 14)),
         stateColor(state),
         relativeTime(s.updated_at),
-        staleText(truncTitle, s.updated_at)
+        titleCell(s, collapsed.hiddenOn.get(s) ?? 0)
       ];
     });
     if (showOrphans) {
@@ -29901,36 +29967,35 @@ async function cmdList(config, opts) {
     if (opts.project) {
       filter["project_name"] = opts.project;
     }
-    const baseFilter = { ...filter, deleted_at: null };
-    const total = await sessions.countDocuments(baseFilter);
-    const mongoSort = opts.sort ? mongoSortSpec(opts.sort) : { updated_at: -1 };
-    const results = await sessions.find(baseFilter).sort(mongoSort).limit(opts.limit).toArray();
+    const all = await sessions.find({ ...filter, deleted_at: null }).sort({ updated_at: -1 }).toArray();
+    const collapsed = opts.history ? null : collapseHistory(all);
+    const visible = collapsed ? collapsed.shown : all;
     if (opts.sort) {
-      sortSessions(results, opts.sort);
+      sortSessions(visible, opts.sort);
     }
+    const results = visible.slice(0, opts.limit);
     if (results.length === 0) {
       console.log("No sessions found.");
       return;
     }
-    if (total > results.length) {
-      console.log(dim(`Showing ${results.length} of ${total} sessions (use --limit to see more)
-`));
+    if (visible.length > results.length) {
+      console.log(dim(`Showing ${results.length} of ${visible.length} sessions (use --limit to see more)`));
     }
+    if (collapsed && collapsed.hidden > 0) {
+      console.log(dim(`${collapsed.hidden} older session(s) from /clear, /compact or resume are folded into "+N" (cs list --all shows them)`));
+    }
+    if (visible.length > results.length || collapsed && collapsed.hidden > 0)
+      console.log("");
     const headers = ["PROJECT", "ID", "HOST", "STATE", "UPDATED", "TITLE"];
     const colWidths = [12, 14, 8, 8, 10, 30];
-    const rows = results.map((s) => {
-      const proj = s.project_name.length > 12 ? s.project_name.slice(0, 11) + ">" : s.project_name;
-      const title = s.title ?? "(no title)";
-      const truncTitle = title.length > 30 ? title.slice(0, 29) + ">" : title;
-      return [
-        staleText(proj, s.updated_at),
-        dim(s.session_id.slice(0, 14)),
-        machineColor(config.listFQDN ? s.machine : s.machine.split(".")[0]),
-        stateColor(s.state),
-        relativeTime(s.updated_at),
-        staleText(truncTitle, s.updated_at)
-      ];
-    });
+    const rows = results.map((s) => [
+      projectCell(s),
+      dim(s.session_id.slice(0, 14)),
+      machineColor(config.listFQDN ? s.machine : s.machine.split(".")[0]),
+      stateColor(s.state),
+      relativeTime(s.updated_at),
+      titleCell(s, collapsed?.hiddenOn.get(s) ?? 0)
+    ]);
     console.log(formatTable(headers, rows, colWidths));
   });
 }
@@ -31436,7 +31501,8 @@ async function dispatch(key, p, config) {
         host: hostArg(p),
         project: p.values.get("--project") ?? null,
         limit: intArg(p, "--limit", 40),
-        sort: sortArg(p)
+        sort: sortArg(p),
+        history: has("--all")
       });
       break;
     case "launch": {

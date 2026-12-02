@@ -46,6 +46,8 @@ import {
   DEFAULT_REMOTE_PATH,
   groupByMachine,
   gcPlan,
+  collapseHistory,
+  liveTmuxClaims,
   LIVE_STATES,
   tmuxOwners,
   parseArgs,
@@ -82,15 +84,6 @@ import {
 
 type SortField = "title" | "updated" | "host" | "project";
 const SORT_FIELDS: SortField[] = ["title", "updated", "host", "project"];
-
-function mongoSortSpec(field: SortField): Record<string, 1 | -1> {
-  switch (field) {
-    case "title": return { title: 1 };
-    case "updated": return { updated_at: -1 };
-    case "host": return { machine: 1 };
-    case "project": return { project_name: 1 };
-  }
-}
 
 function sortSessions<T extends SessionRecord>(sessions: T[], primary: SortField): void {
   // Build sort cascade: primary first, then remaining in canonical order
@@ -482,6 +475,21 @@ async function isClaudeSession(tmuxSession: string): Promise<boolean> {
   return result.stdout.toString().split("\n").some((cmd) => cmd.trim() === "claude");
 }
 
+/** Rows shown before the "+N older" note; list and dashboard share it. */
+function titleCell(s: SessionRecord, olderHidden: number): string {
+  const note = olderHidden > 0 ? ` +${olderHidden}` : "";
+  const width = 30 - note.length;
+  const title = s.title ?? "(no title)";
+  const trunc = title.length > width ? title.slice(0, width - 1) + ">" : title;
+  return staleText(trunc, s.updated_at) + (note ? dim(note) : "");
+}
+
+function projectCell(s: SessionRecord): string {
+  const proj = s.project_name.length > 12 ? s.project_name.slice(0, 11) + ">" : s.project_name;
+  return staleText(proj, s.updated_at);
+}
+
+
 async function cmdDashboard(config: CsConfig, sort: SortField | null, showOrphans: boolean): Promise<void> {
   const machine = getHostname(config);
   requireTmux();
@@ -494,47 +502,38 @@ async function cmdDashboard(config: CsConfig, sort: SortField | null, showOrphan
   }
 
   // Try MongoDB for this machine's sessions
-  const dbSessions = await tryWithDb(config, async (_db, sessions) => {
-    const dbSort = sort ? mongoSortSpec(sort) : { updated_at: -1 as const };
-    return sessions
-      .find({ machine, deleted_at: null })
-      .sort(dbSort)
-      .limit(15)
-      .toArray();
-  });
-
+  // All of this host's live records, collapsed to one row per line of work
+  // (older history hidden), then sorted and cut to 15.
+  const dbAll = await tryWithDb(config, async (_db, sessions) =>
+    sessions.find({ machine, deleted_at: null }).sort({ updated_at: -1 }).toArray()
+  );
+  const collapsed = dbAll ? collapseHistory(dbAll) : null;
+  const dbSessions = collapsed ? collapsed.shown : null;
   if (dbSessions && sort) {
     sortSessions(dbSessions, sort);
   }
+  dbSessions?.splice(15);
 
   console.log(bold("  Claude Session Manager\n"));
 
   const headers = ["PROJECT", "ID", "STATE", "UPDATED", "TITLE"];
   const colWidths = [12, 14, 8, 10, 30];
 
-  if (dbSessions) {
-    // Merge: use DB records but overlay live tmux state
-    // Track which tmux sessions are accounted for
-    const seenTmux = new Set<string>();
+  if (dbSessions && collapsed) {
+    // Merge: use DB records but overlay live tmux state, owner-only.
+    // Track which tmux sessions are accounted for.
+    const claims = liveTmuxClaims(dbSessions, liveStates);
+    const seenTmux = new Set<string>(claims.values());
 
     const rows = dbSessions.map((s) => {
-      let state: SessionState | null = s.state ?? null;
-      if (s.tmux_session && liveStates.has(s.tmux_session)) {
-        state = liveStates.get(s.tmux_session) ?? null;
-        seenTmux.add(s.tmux_session);
-      } else if (s.title && liveStates.has(s.title)) {
-        state = liveStates.get(s.title) ?? null;
-        seenTmux.add(s.title);
-      }
-      const proj = s.project_name.length > 12 ? s.project_name.slice(0, 11) + ">" : s.project_name;
-      const title = s.title ?? "(no title)";
-      const truncTitle = title.length > 30 ? title.slice(0, 29) + ">" : title;
+      const tmux = claims.get(s);
+      const state: SessionState | null = tmux !== undefined ? liveStates.get(tmux) ?? null : s.state ?? null;
       return [
-        staleText(proj, s.updated_at),
+        projectCell(s),
         dim(s.session_id.slice(0, 14)),
         stateColor(state),
         relativeTime(s.updated_at),
-        staleText(truncTitle, s.updated_at),
+        titleCell(s, collapsed.hiddenOn.get(s) ?? 0),
       ];
     });
 
@@ -584,6 +583,7 @@ async function cmdList(
     project: string | null;
     limit: number;
     sort: SortField | null;
+    history: boolean;
   }
 ): Promise<void> {
   await withDb(config, async (_db, sessions) => {
@@ -600,47 +600,39 @@ async function cmdList(
       filter["project_name"] = opts.project;
     }
 
-    const baseFilter = { ...filter, deleted_at: null };
-    const total = await sessions.countDocuments(baseFilter);
-
-    // When sorting by a non-default field, we need MongoDB to sort+limit
-    // on that field so the limit cuts the right records
-    const mongoSort = opts.sort ? mongoSortSpec(opts.sort) : { updated_at: -1 as const };
-    const results = await sessions
-      .find(baseFilter)
-      .sort(mongoSort)
-      .limit(opts.limit)
-      .toArray();
-
+    // Fetch every matching record: collapsing history must see a whole
+    // project+host group before the limit cuts the list.
+    const all = await sessions.find({ ...filter, deleted_at: null }).sort({ updated_at: -1 }).toArray();
+    const collapsed = opts.history ? null : collapseHistory(all);
+    const visible = collapsed ? collapsed.shown : all;
     if (opts.sort) {
-      // Re-sort in memory with full cascade (MongoDB only sorts on primary)
-      sortSessions(results, opts.sort);
+      sortSessions(visible, opts.sort);
     }
+    const results = visible.slice(0, opts.limit);
 
     if (results.length === 0) {
       console.log("No sessions found.");
       return;
     }
 
-    if (total > results.length) {
-      console.log(dim(`Showing ${results.length} of ${total} sessions (use --limit to see more)\n`));
+    if (visible.length > results.length) {
+      console.log(dim(`Showing ${results.length} of ${visible.length} sessions (use --limit to see more)`));
     }
+    if (collapsed && collapsed.hidden > 0) {
+      console.log(dim(`${collapsed.hidden} older session(s) from /clear, /compact or resume are folded into "+N" (cs list --all shows them)`));
+    }
+    if (visible.length > results.length || (collapsed && collapsed.hidden > 0)) console.log("");
 
     const headers = ["PROJECT", "ID", "HOST", "STATE", "UPDATED", "TITLE"];
     const colWidths = [12, 14, 8, 8, 10, 30];
-    const rows = results.map((s) => {
-      const proj = s.project_name.length > 12 ? s.project_name.slice(0, 11) + ">" : s.project_name;
-      const title = s.title ?? "(no title)";
-      const truncTitle = title.length > 30 ? title.slice(0, 29) + ">" : title;
-      return [
-        staleText(proj, s.updated_at),
-        dim(s.session_id.slice(0, 14)),
-        machineColor(config.listFQDN ? s.machine : s.machine.split(".")[0]!),
-        stateColor(s.state),
-        relativeTime(s.updated_at),
-        staleText(truncTitle, s.updated_at),
-      ];
-    });
+    const rows = results.map((s) => [
+      projectCell(s),
+      dim(s.session_id.slice(0, 14)),
+      machineColor(config.listFQDN ? s.machine : s.machine.split(".")[0]!),
+      stateColor(s.state),
+      relativeTime(s.updated_at),
+      titleCell(s, collapsed?.hiddenOn.get(s) ?? 0),
+    ]);
 
     console.log(formatTable(headers, rows, colWidths));
   });
@@ -2646,6 +2638,7 @@ async function dispatch(key: string, p: ParsedArgs, config: CsConfig): Promise<v
         project: p.values.get("--project") ?? null,
         limit: intArg(p, "--limit", 40),
         sort: sortArg(p),
+        history: has("--all"),
       });
       break;
 

@@ -98,6 +98,11 @@ export const LIST_OPTIONS: DefItem[] = [
     help: "Max results (default: 40)",
     desc: "Maximum number of results (default: 40).",
   },
+  {
+    term: "--all",
+    help: "Show full history (don't fold older sessions)",
+    desc: "Show every session, including the older ones normally folded into their project's newest row as `+N`.",
+  },
 ];
 
 export const COMMANDS: CommandDoc[] = [
@@ -108,7 +113,7 @@ export const COMMANDS: CommandDoc[] = [
     summary: "Smart dashboard (--orphans: show untracked claude tmux sessions)",
     details: [
       {
-        p: "Display the local dashboard: a single merged table of this machine's sessions with live tmux state overlaid on database records. No duplicates. Falls back to a tmux-only display if MongoDB is unreachable.",
+        p: "Display the local dashboard: a single merged table of this machine's sessions with live tmux state overlaid on database records. No duplicates: older sessions of the same project fold into its newest row as `+N` (as in `cs list`), and live state goes only to the session that owns its tmux session, never to every older one sharing its name. Falls back to a tmux-only display if MongoDB is unreachable.",
       },
       {
         p: "With `--orphans`, also lists untracked tmux sessions that are running Claude but have no database record (e.g. sessions started manually outside cs).",
@@ -135,12 +140,15 @@ export const COMMANDS: CommandDoc[] = [
   {
     id: "list",
     name: "cs list",
-    args: "[--local] [--host <name>] [--project <name>] [--limit <n>] [--sort [field]]",
+    args: "[--local] [--host <name>] [--project <name>] [--limit <n>] [--sort [field]] [--all]",
     helpArgs: "[options]",
     summary: "List sessions",
     details: [
       {
         p: "List sessions from the database, most recently updated first. Defaults to all hosts.",
+      },
+      {
+        p: "`/clear`, `/compact` and resume each start a new session file, so one line of work leaves a trail of older sessions in the same project on the same host. The list shows only the newest of them and folds the rest into a dim `+N` after its title; an older session still running in tmux is always shown. Nothing is deleted — `--all` shows the full history, and `cs gc` soft-deletes the older ones if you want them gone.",
       },
     ],
     options: LIST_OPTIONS,
@@ -515,7 +523,7 @@ export const ARG_SPECS: Record<string, ArgSpec> = {
   "": { flags: ["--orphans"], optionalValues: ["--sort"], positionals: 0 },
   sync: { flags: ["--quiet"], positionals: 0 },
   list: {
-    flags: ["--local"],
+    flags: ["--local", "--all"],
     values: ["--host", "--project", "--limit"],
     optionalValues: ["--sort"],
     positionals: 0,

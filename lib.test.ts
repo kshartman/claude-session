@@ -20,6 +20,8 @@ import {
   DEFAULT_REMOTE_PATH,
   groupByMachine,
   gcPlan,
+  collapseHistory,
+  liveTmuxClaims,
   tmuxOwners,
   isRunning,
   parseArgs,
@@ -1018,5 +1020,110 @@ describe("fleetHosts", () => {
       cutoff
     );
     expect(r.targets).toEqual(["alpha", "Beta"]);
+  });
+});
+
+// --- history folding (/clear, /compact, resume) ---
+
+describe("parseSessionJsonl skips synthetic user lines for the title", () => {
+  async function titleOf(lines: object[]): Promise<string | null> {
+    const dir = mkdtempSync(join(tmpdir(), "cs-test-"));
+    const file = join(dir, "s.jsonl");
+    try {
+      writeFileSync(file, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+      return (await parseSessionJsonl(file)).title;
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  }
+
+  test("a /clear session is titled by its first real prompt, not the caveat or command echo", async () => {
+    expect(await titleOf([
+      { type: "user", isMeta: true, message: { content: "<local-command-caveat>Caveat: The messages below were generated…</local-command-caveat>" } },
+      { type: "user", message: { content: "<command-name>/clear</command-name>\n            <command-message>clear</command-message>" } },
+      { type: "user", message: { content: "<local-command-stdout></local-command-stdout>" } },
+      { type: "user", message: { content: "fix the parser" } },
+    ])).toBe("fix the parser");
+  });
+
+  test("a /compact session skips the 'This session is being continued' summary", async () => {
+    expect(await titleOf([
+      { type: "user", isCompactSummary: true, isVisibleInTranscriptOnly: true, message: { content: [{ type: "text", text: "This session is being continued from a previous conversation…" }] } },
+      { type: "user", message: { content: [{ type: "text", text: "now add the tests" }] } },
+    ])).toBe("now add the tests");
+  });
+
+  test("a session with only synthetic lines has no title (not boilerplate)", async () => {
+    expect(await titleOf([
+      { type: "user", isMeta: true, message: { content: "<local-command-caveat>x</local-command-caveat>" } },
+      { type: "user", message: { content: "<command-name>/exit</command-name>" } },
+    ])).toBeNull();
+  });
+
+  test("a real prompt that merely mentions a tag is kept", async () => {
+    expect(await titleOf([
+      { type: "user", message: { content: "why does <command-name> show up in titles?" } },
+    ])).toBe("why does <command-name> show up in titles?");
+  });
+});
+
+describe("collapseHistory", () => {
+  type R = { id: string; project_name: string; machine: string; updated_at: Date; state: "IDLE" | "WAITING" | "DEAD" | null };
+  const r = (id: string, project: string, machine: string, day: number, state: R["state"] = null): R => ({
+    id, project_name: project, machine, updated_at: new Date(Date.UTC(2026, 10, day)), state,
+  });
+  const ids = (xs: R[]) => xs.map((x) => x.id);
+
+  test("shows only the newest per project+host and counts the folded ones on it", () => {
+    const recs = [r("d9", "myapp", "h1", 9), r("b5", "webapp", "h1", 5), r("d4", "myapp", "h1", 4), r("d2", "myapp", "h1", 2), r("b1", "webapp", "h1", 1)];
+    const c = collapseHistory(recs);
+    expect(ids(c.shown)).toEqual(["d9", "b5"]); // input order kept
+    expect(c.hiddenOn.get(recs[0]!)).toBe(2);
+    expect(c.hiddenOn.get(recs[1]!)).toBe(1);
+    expect(c.hidden).toBe(3);
+  });
+
+  test("an older session that is still running is never folded", () => {
+    const recs = [r("new", "app", "h1", 3), r("live", "app", "h1", 2, "WAITING"), r("old", "app", "h1", 1, "DEAD")];
+    const c = collapseHistory(recs);
+    expect(ids(c.shown)).toEqual(["new", "live"]);
+    expect(c.hiddenOn.get(recs[0]!)).toBe(1);
+  });
+
+  test("the same project on another host is its own line of work", () => {
+    const c = collapseHistory([r("x", "app", "h1", 1), r("y", "app", "h2", 2)]);
+    expect(ids(c.shown)).toEqual(["x", "y"]);
+    expect(c.hidden).toBe(0);
+  });
+
+  test("folds exactly what gc would remove", () => {
+    const recs = [r("a", "app", "h1", 5), r("b", "app", "h1", 4, "IDLE"), r("c", "app", "h1", 3), r("d", "web", "h2", 2), r("e", "web", "h2", 1)];
+    const c = collapseHistory(recs);
+    const removed = new Set(gcPlan(recs).remove);
+    expect(recs.filter((x) => !c.shown.includes(x)).every((x) => removed.has(x))).toBe(true);
+    expect(c.hidden).toBe(removed.size);
+  });
+});
+
+describe("liveTmuxClaims", () => {
+  type R = { id: string; tmux_session: string | null; title: string | null; updated_at: Date };
+  const r = (id: string, tmux: string | null, title: string | null, day: number): R => ({
+    id, tmux_session: tmux, title, updated_at: new Date(Date.UTC(2026, 10, day)),
+  });
+  const live = new Set(["myapp-main", "other"]);
+  const claimedIds = (m: Map<R, string>) => [...m.keys()].map((x) => x.id).sort();
+
+  test("only the owner gets the live state; older files sharing the name do not", () => {
+    const recs = [r("owner", "myapp-main", "myapp-main", 1), r("old1", null, "myapp-main", 3), r("old2", null, "myapp-main", 2)];
+    expect(claimedIds(liveTmuxClaims(recs, live))).toEqual(["owner"]);
+  });
+
+  test("unsynced records: title fallback goes to the newest one only", () => {
+    const recs = [r("old", null, "myapp-main", 1), r("newest", null, "myapp-main", 5), r("mid", null, "myapp-main", 3)];
+    expect(claimedIds(liveTmuxClaims(recs, live))).toEqual(["newest"]);
+  });
+
+  test("a tmux session that is not live claims nothing", () => {
+    expect(liveTmuxClaims([r("a", "gone", "gone", 1)], live).size).toBe(0);
   });
 });
